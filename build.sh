@@ -1,0 +1,22 @@
+#!/bin/bash
+# ./build.sh        builds build/OneTrackpad.app and build/OneTrackpad.zip (Apple Silicon + Intel)
+# ./build.sh test   builds and runs the tests
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p build
+if [[ "${1:-}" == test ]]; then
+  swiftc -swift-version 5 -o build/tests Sources/{Geometry,Wire,Receiver,Controller}.swift Tests/main.swift
+  exec build/tests
+fi
+app=build/OneTrackpad.app
+rm -rf "$app" build/OneTrackpad.zip
+mkdir -p "$app/Contents/MacOS"
+cp Info.plist "$app/Contents/"
+for arch in arm64 x86_64; do
+  swiftc -O -swift-version 5 -parse-as-library -target "$arch-apple-macos13.0" -o "build/$arch" Sources/*.swift
+done
+lipo -create build/arm64 build/x86_64 -output "$app/Contents/MacOS/OneTrackpad"
+rm build/arm64 build/x86_64
+codesign --force --sign - "$app"
+ditto -c -k --norsrc --noextattr --keepParent "$app" build/OneTrackpad.zip
+echo "Built $PWD/$app"

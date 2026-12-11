@@ -1,0 +1,143 @@
+# OneTrackpad
+
+**One trackpad and keyboard for two Macs, even when they use different Apple Accounts.**
+
+Push your pointer past the edge of one Mac's screen and it appears on the other. Push back and it returns. Your keyboard follows the pointer.
+
+macOS has a built-in version of this called Universal Control, but it only works when both Macs are signed in to the same Apple Account. OneTrackpad is for everyone else: a work Mac beside a personal one, or two people sharing a desk. It is a small menu bar app that connects the Macs directly over your local network, with no account, server or extra hardware.
+
+## Features
+
+- **Cross at the edge.** Put the other Mac on the left, right, above or below. The pointer enters at the matching height.
+- **Click, drag and scroll.** Smooth trackpad scrolling, double-clicks and dragging all work on the other Mac.
+- **Keyboard follows the pointer.** You can turn this off in the menu.
+- **Encrypted and paired.** Macs connect only with a matching pairing code.
+- **Finds the other Mac by itself.** There are no IP addresses to type in.
+- **Recovers safely.** If the connection drops, held keys and buttons are released and your pointer comes back.
+
+## Install
+
+You need two Macs on macOS 13 or later, on the same network. Run the same app on both.
+
+Download `OneTrackpad.zip` from the [latest release](https://github.com/Sheharyar45/OneTrackpad/releases/latest), unzip it and move the app to Applications. Or [build it yourself](#build-from-source).
+
+> [!NOTE]
+> The app is not notarized by Apple, so macOS will probably block it the first time. Go to **System Settings → Privacy & Security** and click **Open Anyway**.
+
+### 1. On the Mac you want to control
+
+1. Open OneTrackpad and choose **Is Controlled**.
+2. Allow **Accessibility**, and **Local Network** if asked.
+3. Keep the pairing code it shows handy.
+
+### 2. On the Mac with the trackpad
+
+1. Open OneTrackpad and choose **Has the Trackpad**.
+2. Allow the same permissions.
+3. Enter the pairing code.
+4. Click the menu bar icon and use **Other Mac Is On The** to pick the side it sits on.
+
+## Use
+
+| To do this | Do this |
+|---|---|
+| Go to the other Mac | Push the pointer against the edge you picked |
+| Come back | Push back through the same edge |
+| Switch from anywhere | Press <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>K</kbd> |
+| Start it automatically | Menu bar icon → **Open at Login** |
+
+If the pointer ever seems stuck, <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>K</kbd> brings it back.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph A["Mac with the trackpad"]
+    T[Trackpad and keyboard] --> C["Event tap<br/>captures input"]
+  end
+  subgraph B["Controlled Mac"]
+    R["Receiver<br/>tracks pointer and held keys"] --> I["Posts events<br/>into macOS"]
+  end
+  C -- "movement, clicks, scrolling, keys<br/>(encrypted)" --> R
+  R -- "pointer left through the edge" --> C
+```
+
+1. The trackpad Mac watches for a short, deliberate push against the chosen edge, so brushing it does nothing.
+2. It then holds back input from its own apps and sends it to the other Mac. Pointer movement is sent as distances rather than screen positions, so the two screens can be different sizes.
+3. The controlled Mac moves its own pointer and replays the input. When the pointer is pushed back through the edge it came from, it hands control back.
+4. A heartbeat runs twice a second. If the other Mac goes quiet, control returns to the trackpad Mac in about two seconds.
+
+## Tech used
+
+Written in **Swift**, using only Apple's own frameworks. There are no third-party dependencies.
+
+| Technology | What it does here |
+|---|---|
+| **Core Graphics** (Quartz Event Services) | Captures input with a `CGEventTap` and replays it with `CGEvent` |
+| **Network.framework** | TCP connection between the Macs, tuned for low delay |
+| **Bonjour** | Finds the other Mac on the local network |
+| **TLS 1.2 with a pre-shared key** | Encrypts input and checks both Macs know the pairing code |
+| **CryptoKit** (HKDF-SHA256) | Turns the pairing code into the encryption key |
+| **AppKit** | The menu bar app and its windows |
+| **IOKit** | Keeps both displays awake while you work across them |
+| **ServiceManagement** | Open at Login |
+| **Bash, `swiftc`, `lipo`, `codesign`** | Builds one app for Apple Silicon and Intel, without Xcode |
+
+### Code layout
+
+| File | Contents |
+|---|---|
+| `Sources/Controller.swift` | The trackpad Mac: event tap, switching, connection |
+| `Sources/Receiver.swift` | The controlled Mac: listener and input replay |
+| `Sources/Wire.swift` | Message format, pairing code, encryption |
+| `Sources/Geometry.swift` | Screen edges, multiple displays, click counting |
+| `Sources/App.swift` | Menu bar, settings, setup windows |
+| `Tests/main.swift` | Tests, with real encrypted connections and a fake pointer |
+
+## Build from source
+
+You need Apple's Command Line Tools (`xcode-select --install`), not the full Xcode.
+
+```bash
+git clone https://github.com/Sheharyar45/OneTrackpad.git
+cd OneTrackpad
+./build.sh        # creates build/OneTrackpad.app and build/OneTrackpad.zip
+./build.sh test   # runs the tests, without touching your real pointer
+```
+
+After you rebuild, macOS treats the app as new. Remove the old OneTrackpad entry from **Accessibility** settings and allow the new one.
+
+## Security
+
+An app that can type on your Mac deserves care, so here is exactly what it does:
+
+- Input travels directly between the two Macs. Nothing goes to the internet.
+- The pairing code carries 80 random bits, and the encryption key is derived from it. A Mac without the code cannot connect.
+- The code is stored in `~/Library/Application Support/OneTrackpad`, in a file only your user can read. **Treat it like a password:** anyone on your network who has it can control that Mac. **Make New Pairing Code** replaces it.
+- The trackpad Mac logs the length, distances and timing of each visit. It never logs keys or clicks.
+
+## Limits
+
+- Pinch, rotate, and three- or four-finger swipes are not sent across.
+- Brightness, volume and media keys stay on the trackpad Mac.
+- Unlock the controlled Mac with its own keyboard or Touch ID first.
+- While a password field is active on the trackpad Mac, macOS stops its keyboard from being forwarded.
+- The clipboard and files are not shared.
+- It is a young project, developed on macOS 15 and used so far on one pair of Macs.
+
+## Troubleshooting
+
+The first line of the menu shows the current status.
+
+| What you see | What to try |
+|---|---|
+| **Looking for the other Mac…** | Check both Macs are on the same network. Some office, campus and guest Wi-Fi stops devices from seeing each other; try another network or a USB-C or Thunderbolt cable between the Macs. |
+| **Can't connect – check the pairing code** | Enter the code again from **Show Pairing Code…** on the other Mac. |
+| **Needs Accessibility permission**, though it is on | Remove OneTrackpad from the Accessibility list, then allow it again. |
+| The pointer is jumpy | Look at `~/Library/Logs/OneTrackpad.log` on the trackpad Mac. It records how each visit ended and the longest network gap. |
+
+Found a bug? [Open an issue](https://github.com/Sheharyar45/OneTrackpad/issues) with your macOS versions and the relevant log lines.
+
+## License
+
+[MIT](LICENSE)
