@@ -1,12 +1,17 @@
 #!/bin/bash
 # ./build.sh        builds build/OneTrackpad.app and build/OneTrackpad.zip (Apple Silicon + Intel)
 # ./build.sh test   builds and runs the tests
+# ./build.sh bench  builds the delay-measuring tool, see Bench/run.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
 if [[ "${1:-}" == test ]]; then
   swiftc -swift-version 5 -o build/tests Sources/{Geometry,Wire,Receiver,Controller}.swift Tests/main.swift
   exec build/tests
+fi
+if [[ "${1:-}" == bench ]]; then
+  swiftc -O -swift-version 5 -o build/bench Sources/{Geometry,Wire}.swift Bench/*.swift
+  exec build/bench selftest
 fi
 app=build/OneTrackpad.app
 rm -rf "$app" build/OneTrackpad.zip
