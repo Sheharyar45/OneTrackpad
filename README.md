@@ -4,6 +4,12 @@
 
 Push your pointer past the edge of one Mac's screen and it appears on the other. Push back and it returns. Your keyboard follows the pointer.
 
+<p align="center">
+  <a href="docs/demo.mp4"><img src="docs/demo.webp" width="360" alt="The pointer moves off one MacBook's screen and onto a second MacBook. Typing on the first one then adds text to a document on the second."></a>
+  <br>
+  <sub>The hand stays on the first Mac. The pointer and the typing show up on the second.</sub>
+</p>
+
 macOS has a built-in version of this called Universal Control, but it only works when both Macs are signed in to the same Apple Account. OneTrackpad is for everyone else: a work Mac beside a personal one, or two people sharing a desk. It is a small menu bar app that connects the Macs directly over your local network, with no account, server or extra hardware.
 
 ## Features
