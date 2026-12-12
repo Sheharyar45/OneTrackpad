@@ -1,11 +1,10 @@
-import CryptoKit
 import Foundation
 import Network
 
-let protocolVersion = 1
-let bonjourType = "_onetrackpad._tcp"
+let protocolVersion = 2
+let bonjourType = "_onetrackpad._udp"
 
-struct ScrollData: Codable, Equatable {
+struct ScrollData: Equatable {
     var lineX = 0, lineY = 0
     var fixedX = 0.0, fixedY = 0.0
     var pointX = 0.0, pointY = 0.0
@@ -13,7 +12,7 @@ struct ScrollData: Codable, Equatable {
     var phase = 0, momentum = 0
 }
 
-enum Message: Codable, Equatable {
+enum Message: Equatable {
     // Trackpad Mac -> controlled Mac
     case enter(session: Int, edge: Edge, fraction: Double)
     case release(session: Int)
@@ -22,37 +21,68 @@ enum Message: Codable, Equatable {
     case scroll(ScrollData, flags: UInt64)
     case key(code: Int, down: Bool, flags: UInt64, isRepeat: Bool)
     case modifiers(code: Int, flags: UInt64)
-    case ping
     // Controlled Mac -> trackpad Mac
     case status(version: Int, ready: Bool)
     case leave(session: Int, fraction: Double)
-    case pong
 }
 
-/// Messages travel as a 2-byte big-endian length followed by JSON.
-struct FrameDecoder {
-    struct TooLarge: Error {}
-    static let maxLength = 4096
-    private var buffer = Data()
+extension Edge {
+    var wireValue: UInt8 {
+        switch self { case .left: return 0; case .right: return 1; case .top: return 2; case .bottom: return 3 }
+    }
+    init?(wireValue: UInt8) {
+        guard let e = Edge.allCases.first(where: { $0.wireValue == wireValue }) else { return nil }
+        self = e
+    }
+}
 
-    static func encode(_ message: Message) throws -> Data {
-        let body = try JSONEncoder().encode(message)
-        guard body.count <= maxLength else { throw TooLarge() }
-        return Data([UInt8(body.count >> 8), UInt8(body.count & 0xff)]) + body
+/// Conversion to and from the Rust core's event type. The byte format and its
+/// checks live in core/src/input.rs. Movement is not an event: the core carries
+/// it as a running total.
+extension Message {
+    var input: OtInput? {
+        var i = OtInput()
+        switch self {
+        case .move: return nil
+        case .enter(let session, let edge, let fraction):
+            (i.kind, i.session, i.edge, i.fraction) = (1, UInt32(truncatingIfNeeded: session), edge.wireValue, fraction)
+        case .release(let session):
+            (i.kind, i.session) = (2, UInt32(truncatingIfNeeded: session))
+        case .leave(let session, let fraction):
+            (i.kind, i.session, i.fraction) = (3, UInt32(truncatingIfNeeded: session), fraction)
+        case .button(let number, let down, let flags):
+            (i.kind, i.number, i.down, i.flags) = (4, UInt8(clamping: number), down, flags)
+        case .scroll(let s, let flags):
+            (i.kind, i.line_x, i.line_y) = (5, Int32(clamping: s.lineX), Int32(clamping: s.lineY))
+            (i.fixed_x, i.fixed_y, i.point_x, i.point_y) = (s.fixedX, s.fixedY, s.pointX, s.pointY)
+            (i.continuous, i.phase, i.momentum, i.flags) = (s.continuous, UInt8(clamping: s.phase), UInt8(clamping: s.momentum), flags)
+        case .key(let code, let down, let flags, let isRepeat):
+            (i.kind, i.code, i.down, i.flags, i.repeat) = (6, UInt16(clamping: code), down, flags, isRepeat)
+        case .modifiers(let code, let flags):
+            (i.kind, i.code, i.flags) = (7, UInt16(clamping: code), flags)
+        case .status(let version, let ready):
+            (i.kind, i.version, i.ready) = (8, UInt16(clamping: version), ready)
+        }
+        return i
     }
 
-    mutating func append(_ data: Data) throws -> [Message] {
-        buffer.append(data)
-        var messages: [Message] = []
-        while buffer.count >= 2 {
-            let s = buffer.startIndex
-            let length = Int(buffer[s]) << 8 | Int(buffer[s + 1])
-            guard length <= Self.maxLength else { throw TooLarge() }
-            guard buffer.count >= 2 + length else { break }
-            messages.append(try JSONDecoder().decode(Message.self, from: buffer.subdata(in: s + 2 ..< s + 2 + length)))
-            buffer = Data(buffer.dropFirst(2 + length))
+    init?(_ i: OtInput) {
+        switch i.kind {
+        case 1:
+            guard let edge = Edge(wireValue: i.edge) else { return nil }
+            self = .enter(session: Int(i.session), edge: edge, fraction: i.fraction)
+        case 2: self = .release(session: Int(i.session))
+        case 3: self = .leave(session: Int(i.session), fraction: i.fraction)
+        case 4: self = .button(number: Int(i.number), down: i.down, flags: i.flags)
+        case 5:
+            self = .scroll(ScrollData(lineX: Int(i.line_x), lineY: Int(i.line_y), fixedX: i.fixed_x, fixedY: i.fixed_y,
+                                      pointX: i.point_x, pointY: i.point_y, continuous: i.continuous,
+                                      phase: Int(i.phase), momentum: Int(i.momentum)), flags: i.flags)
+        case 6: self = .key(code: Int(i.code), down: i.down, flags: i.flags, isRepeat: i.repeat)
+        case 7: self = .modifiers(code: Int(i.code), flags: i.flags)
+        case 8: self = .status(version: Int(i.version), ready: i.ready)
+        default: return nil
         }
-        return messages
     }
 }
 
@@ -77,53 +107,62 @@ enum PairingCode {
     }
 }
 
-/// TCP + TLS 1.2 keyed by the pairing code: both sides must know it, and
-/// everything after the handshake is encrypted.
-func secureParameters(code: String) -> NWParameters {
-    let key = HKDF<SHA256>.deriveKey(
-        inputKeyMaterial: SymmetricKey(data: Data((PairingCode.normalize(code) ?? code).utf8)),
-        salt: Data("OneTrackpad".utf8), info: Data("tls-psk-v1".utf8), outputByteCount: 32)
-    let psk = key.withUnsafeBytes { DispatchData(bytes: $0) }
-    let identity = Data("onetrackpad".utf8).withUnsafeBytes { DispatchData(bytes: $0) }
-
-    let tls = NWProtocolTLS.Options()
-    let sec = tls.securityProtocolOptions
-    sec_protocol_options_add_pre_shared_key(sec, psk as __DispatchData, identity as __DispatchData)
-    sec_protocol_options_append_tls_ciphersuite(
-        sec, tls_ciphersuite_t(rawValue: UInt16(TLS_PSK_WITH_AES_128_GCM_SHA256))!)
-    sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv12)
-    sec_protocol_options_set_max_tls_protocol_version(sec, .TLSv12)
-
-    let tcp = NWProtocolTCP.Options()
-    tcp.noDelay = true
-    tcp.connectionTimeout = 5
-    let parameters = NWParameters(tls: tls, tcp: tcp)
-    parameters.serviceClass = .interactiveVideo
-    return parameters
+func datagramParameters() -> NWParameters {
+    let p = NWParameters.udp
+    p.serviceClass = .interactiveVideo
+    return p
 }
 
-/// One encrypted connection. All callbacks arrive on the main queue.
+/// One encrypted connection. The Rust core decides what to send and when; this
+/// moves its datagrams through Network.framework. Use from the main queue only,
+/// which is also where all callbacks arrive.
 final class Channel {
+    enum Side { case connecting, listening }
+
     let connection: NWConnection
+    private let side: Side
+    private let secret: [UInt8]
+    private var core: OpaquePointer?
     private(set) var isReady = false
-    private var closed = false
-    var isClosed: Bool { closed }
-    private var decoder = FrameDecoder()
+    private(set) var isClosed = false
+    private var pumping = false
+    private var pumpAgain = false
+    private var timer: DispatchSourceTimer?
+    private var datagram = [UInt8](repeating: 0, count: Int(OT_MAX_DATAGRAM))
     var onReady: (() -> Void)?
     var onMessage: ((Message) -> Void)?
     var onClose: (() -> Void)?
 
-    init(_ connection: NWConnection) { self.connection = connection }
+    init(_ connection: NWConnection, _ side: Side, code: String) {
+        self.connection = connection
+        self.side = side
+        secret = Array((PairingCode.normalize(code) ?? code).utf8)
+    }
+
+    deinit {
+        timer?.cancel()
+        if let core { ot_free(core) }
+    }
+
+    private static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds / 1000 }
+
+    /// Seconds since the other side was last heard from.
+    var silence: TimeInterval { core.map { Double(ot_silence($0, Self.now())) / 1e6 } ?? 0 }
+    /// Smoothed round trip in seconds, or 0 if not known yet.
+    var roundTrip: TimeInterval { core.map { Double(ot_round_trip($0)) / 1e6 } ?? 0 }
 
     func start() {
         connection.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+            guard let self, !self.isClosed else { return }
             switch state {
             case .ready:
-                self.isReady = true
-                self.onReady?()
+                guard self.core == nil else { return }
+                self.core = self.side == .connecting
+                    ? ot_connect(self.secret, self.secret.count, Self.now())
+                    : ot_listen(self.secret, self.secret.count)
                 self.receive()
-            case .failed, .cancelled, .waiting: self.close()
+                self.pump()
+            case .failed, .cancelled: self.close()
             default: break
             }
         }
@@ -134,29 +173,85 @@ final class Channel {
     }
 
     func send(_ message: Message) {
-        guard isReady, !closed, let data = try? FrameDecoder.encode(message) else { return }
-        connection.send(content: data, completion: .contentProcessed { [weak self] error in
-            if error != nil { self?.close() }
-        })
+        guard isReady, !isClosed, let core else { return }
+        if case .move(let dx, let dy) = message {
+            ot_motion(core, dx, dy)
+        } else if var input = message.input {
+            // Refused only if the value is invalid or thousands are unconfirmed,
+            // in which case the link is about to time out anyway.
+            _ = ot_send(core, &input)
+        }
+        pump()
     }
 
     func close() {
-        guard !closed else { return }
-        closed = true
+        guard !isClosed else { return }
+        isClosed = true
         isReady = false
-        connection.cancel()
+        timer?.cancel(); timer = nil
+        if let core {
+            ot_close(core)
+            transmit(core)
+        }
+        // Give the goodbye a moment to leave before the socket goes away.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [connection] in connection.cancel() }
         let handler = onClose
         (onReady, onMessage, onClose) = (nil, nil, nil)
         handler?()
     }
 
     private func receive() {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, error in
-            guard let self, !self.closed else { return }
-            if let data {
-                do { for m in try self.decoder.append(data) { self.onMessage?(m) } } catch { return self.close() }
+        connection.receiveMessage { [weak self] data, _, _, error in
+            guard let self, !self.isClosed, let core = self.core else { return }
+            if let data, !data.isEmpty {
+                _ = data.withUnsafeBytes {
+                    ot_handle(core, Self.now(), $0.bindMemory(to: UInt8.self).baseAddress, data.count)
+                }
+                self.pump()
             }
-            if done || error != nil { self.close() } else { self.receive() }
+            if error != nil { self.close() } else if !self.isClosed { self.receive() }
         }
+    }
+
+    private func transmit(_ core: OpaquePointer) {
+        while case let n = ot_poll_transmit(core, Self.now(), &datagram), n > 0 {
+            connection.send(content: Data(datagram[0 ..< n]), completion: .idempotent)
+        }
+    }
+
+    /// Sends what is due, delivers what has arrived and sets the next timer.
+    /// Callbacks may send or close, so a nested call only asks for another turn.
+    private func pump() {
+        guard let core, !isClosed else { return }
+        if pumping { pumpAgain = true; return }
+        pumping = true
+        defer { pumping = false }
+        repeat {
+            pumpAgain = false
+            transmit(core)
+            var event = OtEvent()
+            while !isClosed, ot_poll_event(core, &event) {
+                switch event.kind {
+                case 1:
+                    isReady = true
+                    onReady?()
+                case 2: onMessage?(.move(dx: event.dx, dy: event.dy))
+                case 3: if let m = Message(event.input) { onMessage?(m) }
+                default: close()
+                }
+            }
+        } while pumpAgain && !isClosed
+        if !isClosed { schedule(ot_next_timeout(core)) }
+    }
+
+    private func schedule(_ due: UInt64) {
+        guard due != .max else { timer?.schedule(deadline: .distantFuture); return }
+        if timer == nil {
+            let t = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+            t.setEventHandler { [weak self] in self?.pump() }
+            t.resume()
+            timer = t
+        }
+        timer!.schedule(deadline: DispatchTime(uptimeNanoseconds: due * 1000), leeway: .microseconds(200))
     }
 }

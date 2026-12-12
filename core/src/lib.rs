@@ -16,9 +16,11 @@
 
 pub mod endpoint;
 pub mod ffi;
+pub mod input;
 pub mod packet;
 
 pub use endpoint::{CloseReason, Endpoint, Event, Micros, SendError};
+pub use input::Input;
 
 /// Largest datagram ever produced. Fits any ordinary link without fragmenting.
 pub const MAX_DATAGRAM: usize = 1200;

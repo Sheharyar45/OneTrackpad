@@ -59,16 +59,16 @@ check(clicks.press(button: 0, at: .zero, now: 0, interval: 0.5) == 1 && clicks.p
 check(clicks.press(button: 0, at: CGPoint(x: 90, y: 0), now: 0.3, interval: 0.5) == 1, "click elsewhere starts over")
 
 print("Messages")
-let sample: [Message] = [.enter(session: 3, edge: .left, fraction: 0.25), .move(dx: -3, dy: 4.5), .ping]
-let stream = sample.reduce(Data()) { $0 + (try! FrameDecoder.encode($1)) }
-var decoder = FrameDecoder(), decoded: [Message] = []
-for byte in stream { decoded += try! decoder.append(Data([byte])) }
-check(decoded == sample, "messages survive being split byte by byte")
-var bad = FrameDecoder()
-check((try? bad.append(Data([0xff, 0xff]))) == nil, "oversized frame rejected")
 let s = ScrollData(lineX: 1, lineY: -2, fixedX: 0.5, fixedY: -1.75, pointX: 4, pointY: -17, continuous: true, phase: 2, momentum: 0)
 check(makeScrollEvent(s, source: nil).map(readScroll) == s, "trackpad scroll keeps every detail")
 let code = PairingCode.generate()
+let sample: [Message] = [
+    .enter(session: 3, edge: .bottom, fraction: 0.25), .release(session: 4), .leave(session: 5, fraction: 1),
+    .button(number: 2, down: true, flags: 1 << 40), .scroll(s, flags: 7), .key(code: 255, down: true, flags: 9, isRepeat: true),
+    .modifiers(code: 56, flags: 131072), .status(version: 2, ready: true),
+]
+check(sample.allSatisfy { m in m.input.flatMap(Message.init) == m }, "every message converts to and from the Rust core")
+check(Edge.allCases.allSatisfy { Edge(wireValue: $0.wireValue) == $0 }, "every edge too")
 check(PairingCode.normalize(" " + code.lowercased() + "\n") == PairingCode.normalize(code), "code accepts lower case and spaces")
 check(PairingCode.normalize("ABC") == nil, "short code rejected")
 
@@ -84,9 +84,9 @@ intruder.start(code: PairingCode.generate(), direct: [endpoint])
 _ = wait(3) { intruder.isConnected }
 check(!intruder.isConnected && !receiver.isConnected, "wrong pairing code refused")
 intruder.stop()
-let plain = NWConnection(to: endpoint, using: .tcp)
+let plain = NWConnection(to: endpoint, using: .udp)
 plain.start(queue: .main)
-plain.send(content: try! FrameDecoder.encode(.enter(session: 1, edge: .left, fraction: 0)), completion: .idempotent)
+for kind: UInt8 in 0 ..< 5 { plain.send(content: Data([kind] + [UInt8](repeating: 1, count: 60)), completion: .idempotent) }
 _ = wait(1) { receiver.isActive }
 check(!receiver.isActive && rec.log.isEmpty, "unencrypted input ignored")
 plain.cancel()
@@ -193,7 +193,7 @@ for (name, location) in models {
 }
 
 print("Several Macs on the network")
-let silent = try! NWListener(using: .tcp) // accepts connections but never answers
+let silent = try! NWListener(using: .udp) // receives but never answers
 var ignored: [NWConnection] = []
 silent.newConnectionHandler = { ignored.append($0); $0.start(queue: .main) }
 silent.start(queue: .main)
@@ -208,6 +208,58 @@ check(wait(2) { many.isUsable } && right.isConnected && !wrong.isConnected, "the
 _ = wait(8) { false }
 check(many.isUsable && right.isConnected, "and stays connected")
 many.stop(); wrong.stop(); right.stop(); silent.cancel()
+
+print("The network dying mid-use")
+/// Passes datagrams between the two ends until told to stop, like Wi-Fi going away.
+final class Relay {
+    var alive = true
+    var port: UInt16? { listener.port?.rawValue }
+    private let listener = try! NWListener(using: .udp), target: NWEndpoint
+    private var links: [NWConnection] = []
+    init(to target: NWEndpoint) {
+        self.target = target
+        listener.newConnectionHandler = { [unowned self] near in
+            let far = NWConnection(to: self.target, using: .udp)
+            self.links += [near, far]
+            self.pass(near, far); self.pass(far, near)
+            near.start(queue: .main); far.start(queue: .main)
+        }
+        listener.start(queue: .main)
+    }
+    private func pass(_ a: NWConnection, _ b: NWConnection) {
+        a.receiveMessage { [weak self] d, _, _, e in
+            guard let self else { return }
+            if let d, self.alive { b.send(content: d, completion: .idempotent) }
+            if e == nil { self.pass(a, b) }
+        }
+    }
+    func stop() { links.forEach { $0.cancel() }; listener.cancel() }
+}
+do {
+    let rec = Recorder(), r = Receiver(injector: rec, advertise: false), p = FakePointer()
+    r.start(code: code)
+    _ = wait(5) { r.port != nil }
+    let relay = Relay(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: r.port!)!))
+    _ = wait(5) { relay.port ?? 0 != 0 }
+    let c = Controller(pointer: p, layout: one)
+    var reason = ""
+    c.onTripEnd = { reason = $0 }
+    c.start(code: code, direct: [.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: relay.port!)!)])
+    _ = wait(5) { c.link.isUsable }
+    for _ in 0 ..< 2 { _ = c.handle(.mouseMoved, motion(edgePoint, 20, 0)) }
+    _ = wait(2) { r.isActive }
+    let press = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: edgePoint, mouseButton: .left)!
+    _ = c.handle(.leftMouseDown, press)
+    check(wait(2) { rec.log.last == "button0 down x1" } && c.isRemote, "on the other Mac with the button held")
+    relay.alive = false
+    let t = Date()
+    check(wait(4) { !c.isRemote } && !p.pinned && !p.hidden, String(format: "pointer comes back by itself after %.1f s", -t.timeIntervalSinceNow))
+    check(reason.hasPrefix("Connection lost"), "and the log says why")
+    check(wait(3) { !r.isActive } && rec.log.last == "button0 up x1", "the other Mac lets go of the button")
+    relay.alive = true
+    check(wait(8) { c.link.isUsable }, "reconnects when the network returns")
+    c.stop(); r.stop(); relay.stop()
+}
 
 print("Finding the other Mac by itself (Bonjour)")
 let r2 = Receiver(injector: rec), l2 = Link()

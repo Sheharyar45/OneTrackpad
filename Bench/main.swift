@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 // Measures how long input takes to reach the other end, with both ends on
-// this Mac. "tcp" is the app's own networking code, "udp" is the Rust core.
+// this Mac. "tcp" is the connection used up to version 1.2, "udp" the current one.
 //   bench selftest
 //   bench probe <port>                         delay and loss of the link itself
 //   bench run <tcp|udp> <label> <seconds> <port> [file]
@@ -81,19 +81,19 @@ protocol Transport {
     func stop()
 }
 
-/// What the app uses today: the real Channel from Sources/Wire.swift.
+/// The app's connection up to version 1.2.
 final class TCPTransport: Transport {
-    private var server: Channel?
-    private let client: Channel, listener: NWListener
+    private var server: TCPChannel?
+    private let client: TCPChannel, listener: NWListener
     var isReady: Bool { client.isReady && server?.isReady == true }
 
     init(port: NWEndpoint.Port, into arrivals: Arrivals) {
         let code = PairingCode.generate()
         guard let l = try? NWListener(using: secureParameters(code: code), on: port) else { die("TCP port \(port) is busy") }
         listener = l
-        client = Channel(NWConnection(host: "127.0.0.1", port: port, using: secureParameters(code: code)))
+        client = TCPChannel(NWConnection(host: "127.0.0.1", port: port, using: secureParameters(code: code)))
         l.newConnectionHandler = { [weak self] c in
-            let s = Channel(c)
+            let s = TCPChannel(c)
             self?.server = s
             s.onMessage = { m in
                 switch m {
@@ -113,75 +113,37 @@ final class TCPTransport: Transport {
     func stop() { client.close(); server?.close(); listener.cancel() }
 }
 
-/// The Rust protocol in core/, with Network.framework moving its datagrams.
+/// The app's connection now: the Channel in Sources/Wire.swift and the Rust core.
 final class UDPTransport: Transport {
-    final class End {
-        let core: OpaquePointer
-        var connection: NWConnection?
-        var connected = false
-        var onEvent: ((OtEvent) -> Void)?
-        private var timer: DispatchSourceTimer?
-        private var out = [UInt8](repeating: 0, count: Int(OT_MAX_DATAGRAM))
-        private static func micros() -> UInt64 { UInt64(now() * 1e6) }
-
-        init(connect: Bool, secret: [UInt8]) {
-            core = connect ? ot_connect(secret, secret.count, Self.micros()) : ot_listen(secret, secret.count)
-        }
-        func attach(_ c: NWConnection) { connection = c; c.start(queue: .main); receive(c) }
-        private func receive(_ c: NWConnection) {
-            c.receiveMessage { [weak self] d, _, _, e in
-                guard let self else { return }
-                if let d, !d.isEmpty {
-                    _ = d.withUnsafeBytes { ot_handle(self.core, Self.micros(), $0.bindMemory(to: UInt8.self).baseAddress, d.count) }
-                    self.pump()
-                }
-                if e == nil { self.receive(c) }
-            }
-        }
-        func pump() {
-            while case let n = ot_poll_transmit(core, Self.micros(), &out), n > 0 {
-                connection?.send(content: Data(out[0 ..< n]), completion: .idempotent)
-            }
-            var e = OtEvent()
-            while ot_poll_event(core, &e) {
-                if e.kind == 1 { connected = true } else if e.kind == 4 { connected = false }
-                onEvent?(e)
-            }
-            timer?.cancel(); timer = nil
-            let due = ot_next_timeout(core)
-            guard due != .max else { return }
-            let t = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
-            let wait = due > Self.micros() ? due - Self.micros() : 0
-            t.schedule(deadline: .now() + .microseconds(Int(wait)), leeway: .microseconds(100))
-            t.setEventHandler { [weak self] in self?.pump() }
-            t.resume()
-            timer = t
-        }
-        func stop() { ot_close(core); pump(); timer?.cancel(); timer = nil; connection?.cancel() }
-        deinit { timer?.cancel(); ot_free(core) }
-    }
-    private let client: End, server: End, listener: NWListener
-    var isReady: Bool { client.connected && server.connected }
+    private var server: Channel?
+    private let client: Channel, listener: NWListener
+    var isReady: Bool { client.isReady && server?.isReady == true }
 
     init(port: NWEndpoint.Port, into arrivals: Arrivals) {
-        let secret = Array(PairingCode.normalize(PairingCode.generate())!.utf8)
-        (client, server) = (End(connect: true, secret: secret), End(connect: false, secret: secret))
-        let p = NWParameters.udp
+        let code = PairingCode.generate(), p = datagramParameters()
         p.allowLocalEndpointReuse = true
         guard let l = try? NWListener(using: p, on: port) else { die("UDP port \(port) is busy") }
         listener = l
-        server.onEvent = { e in
-            if e.kind == 2 { arrivals.move(Int(e.dx.rounded())) } else if e.kind == 3 { arrivals.click() }
+        client = Channel(NWConnection(host: "127.0.0.1", port: port, using: datagramParameters()), .connecting, code: code)
+        l.newConnectionHandler = { [weak self] c in
+            let s = Channel(c, .listening, code: code)
+            self?.server = s
+            s.onMessage = { m in
+                switch m {
+                case .move(let dx, _): arrivals.move(Int(dx.rounded()))
+                case .button: arrivals.click()
+                default: break
+                }
+            }
+            s.start()
         }
-        l.newConnectionHandler = { [server] in server.attach($0) }
         l.start(queue: .main)
         spin(3) { l.state == .ready }
-        client.attach(NWConnection(host: "127.0.0.1", port: port, using: .udp))
-        client.pump()
+        client.start()
     }
-    func move() { ot_motion(client.core, 1, 0); client.pump() }
-    func click(down: Bool) { var b: [UInt8] = [1, 0, down ? 1 : 0]; _ = ot_send(client.core, &b, b.count); client.pump() }
-    func stop() { client.stop(); server.stop(); listener.cancel() }
+    func move() { client.send(.move(dx: 1, dy: 0)) }
+    func click(down: Bool) { client.send(.button(number: 0, down: down, flags: 0)) }
+    func stop() { client.close(); server?.close(); listener.cancel() }
 }
 
 /// Steady movement at trackpad speed, with a click or release every quarter second.

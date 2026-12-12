@@ -11,7 +11,6 @@ final class Link {
     private var attempts: [NWEndpoint: Channel] = [:]
     private var timer: Timer?
     private var stopped = true
-    private var lastPong: TimeInterval = 0
     private var failures = 0
 
     private(set) var isConnected = false
@@ -23,7 +22,8 @@ final class Link {
     /// Found a Mac but could not get through several times: most likely a wrong code.
     var codeLooksWrong: Bool { !isConnected && foundAny && failures >= 3 }
     var isUsable: Bool { isConnected && peerReady && !versionMismatch }
-    var silence: TimeInterval { ProcessInfo.processInfo.systemUptime - lastPong }
+    var silence: TimeInterval { channel?.silence ?? 0 }
+    var roundTrip: TimeInterval { channel?.roundTrip ?? 0 }
 
     var onChange: (() -> Void)?
     var onMessage: ((Message) -> Void)?
@@ -34,7 +34,7 @@ final class Link {
         stopped = false
         self.code = code
         if direct.isEmpty { browse() } else { endpoints = direct; connect() }
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.connect() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -88,7 +88,7 @@ final class Link {
     }
 
     private func attempt(_ endpoint: NWEndpoint) {
-        let c = Channel(NWConnection(to: endpoint, using: secureParameters(code: code)))
+        let c = Channel(NWConnection(to: endpoint, using: datagramParameters()), .connecting, code: code)
         attempts[endpoint] = c
         c.onReady = { [weak self, weak c] in
             guard let self, let c else { return }
@@ -96,20 +96,17 @@ final class Link {
             self.channel = c
             self.isConnected = true
             self.failures = 0
-            self.lastPong = ProcessInfo.processInfo.systemUptime
             if case .service(let name, _, _, _) = endpoint { self.peerName = name }
             for other in self.attempts.values where other !== c { other.close() }
             self.onChange?()
         }
         c.onMessage = { [weak self] m in
             guard let self else { return }
-            self.lastPong = ProcessInfo.processInfo.systemUptime
             switch m {
             case .status(let version, let ready):
                 self.versionMismatch = version != protocolVersion
                 self.peerReady = ready
                 self.onChange?()
-            case .pong: break
             default: self.onMessage?(m)
             }
         }
@@ -130,12 +127,6 @@ final class Link {
             }
         }
         c.start()
-    }
-
-    private func tick() {
-        guard isConnected else { return connect() }
-        channel?.send(.ping)
-        if silence > 4 { channel?.close() }
     }
 }
 
@@ -224,7 +215,7 @@ final class Controller {
         if trusted, tap == nil { startTap() } else if !trusted, tap != nil { goLocal("Permission removed"); stopTap() }
         if isRemote {
             trip.longestSilence = max(trip.longestSilence, link.silence)
-            if link.silence > 1.75 { goLocal("Other Mac stopped responding") }
+            trip.roundTrip = link.roundTrip
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastActivity > 15 { lastActivity = now; declareUserActivity() }
         }
@@ -378,6 +369,7 @@ struct TripStats {
     private var events = 0, travelX = 0.0, travelY = 0.0, largest = 0.0
     private var low: CGPoint?, high = CGPoint.zero
     var longestSilence: TimeInterval = 0
+    var roundTrip: TimeInterval = 0
 
     mutating func record(location p: CGPoint, dx: Double, dy: Double) {
         events += 1
@@ -390,9 +382,9 @@ struct TripStats {
 
     func summary(reason: String) -> String {
         let l = low ?? .zero
-        return String(format: "%@ after %.1fs: %d moves, travel %.0f,%.0f, largest step %.0f, position %.0f,%.0f to %.0f,%.0f, longest network gap %.2fs",
+        return String(format: "%@ after %.1fs: %d moves, travel %.0f,%.0f, largest step %.0f, position %.0f,%.0f to %.0f,%.0f, longest network gap %.2fs, round trip %.1f ms",
                       reason, ProcessInfo.processInfo.systemUptime - start, events, travelX, travelY, largest,
-                      l.x, l.y, high.x, high.y, longestSilence)
+                      l.x, l.y, high.x, high.y, longestSilence, roundTrip * 1000)
     }
 }
 

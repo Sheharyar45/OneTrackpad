@@ -36,7 +36,6 @@ final class Receiver {
     private var heldModifiers: [Int] = []
     private var flags: UInt64 = 0
     private var lastMove: TimeInterval = 0
-    private var lastHeard: TimeInterval = 0
     private var lastWake: TimeInterval = 0
     private var reportedReady: Bool?
 
@@ -56,7 +55,7 @@ final class Receiver {
         stopped = false
         self.code = code
         listen()
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.reportStatus() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -73,7 +72,7 @@ final class Receiver {
     }
 
     private func listen() {
-        guard !stopped, let l = try? NWListener(using: secureParameters(code: code)) else { return }
+        guard !stopped, let l = try? NWListener(using: datagramParameters()) else { return }
         if advertise { l.service = NWListener.Service(type: bonjourType) }
         l.newConnectionHandler = { [weak self] in self?.accept($0) }
         l.stateUpdateHandler = { [weak self, weak l] state in
@@ -98,7 +97,7 @@ final class Receiver {
     private func accept(_ connection: NWConnection) {
         // Connections that have not proved they know the code are capped and time out.
         guard pending.count < 8 else { return connection.cancel() }
-        let c = Channel(connection)
+        let c = Channel(connection, .listening, code: code)
         pending.append(c)
         c.onClose = { [weak self, weak c] in self?.pending.removeAll { $0 === c } }
         c.onReady = { [weak self, weak c] in
@@ -107,7 +106,6 @@ final class Receiver {
             self.channel?.close()
             self.channel = c
             self.isConnected = true
-            self.lastHeard = ProcessInfo.processInfo.systemUptime
             self.reportedReady = nil
             c.onMessage = { [weak self] in self?.handle($0) }
             c.onClose = { [weak self, weak c] in
@@ -123,11 +121,6 @@ final class Receiver {
         c.start()
     }
 
-    private func tick() {
-        reportStatus()
-        if channel != nil, ProcessInfo.processInfo.systemUptime - lastHeard > 3 { channel?.close() }
-    }
-
     private func reportStatus() {
         let ready = injector.canInject
         guard channel != nil, ready != reportedReady else { return }
@@ -137,10 +130,7 @@ final class Receiver {
 
     func handle(_ message: Message) {
         let now = ProcessInfo.processInfo.systemUptime
-        lastHeard = now
         switch message {
-        case .ping:
-            channel?.send(.pong)
         case .enter(let id, let edge, let fraction):
             deactivate()
             session = id

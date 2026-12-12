@@ -162,6 +162,11 @@ impl Endpoint {
         self.session.as_ref()?.rtt
     }
 
+    /// Time since the peer was last heard from.
+    pub fn silence(&self, now: Micros) -> Option<Micros> {
+        Some(now.saturating_sub(self.session.as_ref()?.last_heard))
+    }
+
     /// Adds pointer movement. Never queues: only the running total is sent.
     pub fn motion(&mut self, dx: f64, dy: f64) {
         let Some(s) = &mut self.session else { return };
