@@ -10,7 +10,9 @@ if [[ "${1:-}" == test ]]; then
   exec build/tests
 fi
 if [[ "${1:-}" == bench ]]; then
-  swiftc -O -swift-version 5 -o build/bench Sources/{Geometry,Wire}.swift Bench/*.swift
+  PATH="$PATH:$HOME/.cargo/bin" cargo build --release --manifest-path core/Cargo.toml
+  swiftc -O -swift-version 5 -import-objc-header core/include/onetrackpad.h -o build/bench \
+    Sources/{Geometry,Wire}.swift Bench/*.swift core/target/release/libonetrackpad_core.a
   exec build/bench selftest
 fi
 app=build/OneTrackpad.app

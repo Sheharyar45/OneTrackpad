@@ -49,6 +49,8 @@ echo "Testing 4 ms each way, ${seconds}s per test. Movement at 120 per second."
 for loss in 0 0.01 0.02 0.05; do
   set_link 4 "$loss"
   label="loss-$(awk -v l="$loss" 'BEGIN { print l * 100 }')pct"
-  user "$bench" run "$label" "$seconds" $port "$results/$label.json"
+  for transport in tcp udp; do
+    user "$bench" run $transport "$label" "$seconds" $port "$results/$label-$transport.json"
+  done
 done
 echo "Saved to $results"

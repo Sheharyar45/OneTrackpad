@@ -1,0 +1,25 @@
+[package]
+name = "onetrackpad-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Low-latency encrypted input transport over UDP"
+publish = false
+
+[lib]
+name = "onetrackpad_core"
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+getrandom = "0.2"
+hkdf = "0.12"
+sha2 = "0.10"
+snow = "0.9"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

@@ -1,11 +1,12 @@
 import Foundation
 import Network
 
-// Measures how long input takes to reach the other end, using the app's own
-// networking code (Sources/Wire.swift) with both ends on this Mac.
+// Measures how long input takes to reach the other end, with both ends on
+// this Mac. "tcp" is the app's own networking code, "udp" is the Rust core.
 //   bench selftest
 //   bench probe <port>                         delay and loss of the link itself
-//   bench run <label> <seconds> <port> [file]  measure, optionally saving JSON
+//   bench run <tcp|udp> <label> <seconds> <port> [file]
+//                                              measure, optionally saving JSON
 
 func now() -> Double { ProcessInfo.processInfo.systemUptime }
 func spin(_ seconds: Double, until done: () -> Bool = { false }) {
@@ -65,49 +66,149 @@ func probe(port: UInt16, count: Int) -> LinkReport {
     return report
 }
 
-/// Steady movement at trackpad speed, with a click or release every quarter second.
-func run(label: String, seconds: Double, port: UInt16) -> RunReport {
-    let link = probe(port: port, count: 3000)
-    let code = PairingCode.generate(), rate = 120.0, total = Int(seconds * rate)
-    guard let listener = try? NWListener(using: secureParameters(code: code), on: NWEndpoint.Port(rawValue: port)!)
-    else { die("TCP port \(port) is busy") }
-    var server: Channel?
-    var movesIn: [(time: Double, upTo: Int)] = [], clicksIn: [(time: Double, upTo: Int)] = []
-    var movesOut: [Double] = [], clicksOut: [Double] = []
-    listener.newConnectionHandler = { c in
-        server = Channel(c)
-        server!.onMessage = { m in
-            switch m {
-            case .move: movesIn.append((now(), movesIn.count))
-            case .button: clicksIn.append((now(), clicksIn.count))
-            default: break
+/// Where a transport under test reports what reached the far end.
+final class Arrivals {
+    var moves: [(time: Double, upTo: Int)] = [], clicks: [(time: Double, upTo: Int)] = []
+    var moved = 0
+    func move(_ n: Int) { moved += n; moves.append((now(), moved - 1)) }
+    func click() { clicks.append((now(), clicks.count)) }
+}
+
+protocol Transport {
+    var isReady: Bool { get }
+    func move()
+    func click(down: Bool)
+    func stop()
+}
+
+/// What the app uses today: the real Channel from Sources/Wire.swift.
+final class TCPTransport: Transport {
+    private var server: Channel?
+    private let client: Channel, listener: NWListener
+    var isReady: Bool { client.isReady && server?.isReady == true }
+
+    init(port: NWEndpoint.Port, into arrivals: Arrivals) {
+        let code = PairingCode.generate()
+        guard let l = try? NWListener(using: secureParameters(code: code), on: port) else { die("TCP port \(port) is busy") }
+        listener = l
+        client = Channel(NWConnection(host: "127.0.0.1", port: port, using: secureParameters(code: code)))
+        l.newConnectionHandler = { [weak self] c in
+            let s = Channel(c)
+            self?.server = s
+            s.onMessage = { m in
+                switch m {
+                case .move: arrivals.move(1)
+                case .button: arrivals.click()
+                default: break
+                }
+            }
+            s.start()
+        }
+        l.start(queue: .main)
+        spin(3) { l.state == .ready }
+        client.start()
+    }
+    func move() { client.send(.move(dx: 1, dy: 0)) }
+    func click(down: Bool) { client.send(.button(number: 0, down: down, flags: 0)) }
+    func stop() { client.close(); server?.close(); listener.cancel() }
+}
+
+/// The Rust protocol in core/, with Network.framework moving its datagrams.
+final class UDPTransport: Transport {
+    final class End {
+        let core: OpaquePointer
+        var connection: NWConnection?
+        var connected = false
+        var onEvent: ((OtEvent) -> Void)?
+        private var timer: DispatchSourceTimer?
+        private var out = [UInt8](repeating: 0, count: Int(OT_MAX_DATAGRAM))
+        private static func micros() -> UInt64 { UInt64(now() * 1e6) }
+
+        init(connect: Bool, secret: [UInt8]) {
+            core = connect ? ot_connect(secret, secret.count, Self.micros()) : ot_listen(secret, secret.count)
+        }
+        func attach(_ c: NWConnection) { connection = c; c.start(queue: .main); receive(c) }
+        private func receive(_ c: NWConnection) {
+            c.receiveMessage { [weak self] d, _, _, e in
+                guard let self else { return }
+                if let d, !d.isEmpty {
+                    _ = d.withUnsafeBytes { ot_handle(self.core, Self.micros(), $0.bindMemory(to: UInt8.self).baseAddress, d.count) }
+                    self.pump()
+                }
+                if e == nil { self.receive(c) }
             }
         }
-        server!.start()
+        func pump() {
+            while case let n = ot_poll_transmit(core, Self.micros(), &out), n > 0 {
+                connection?.send(content: Data(out[0 ..< n]), completion: .idempotent)
+            }
+            var e = OtEvent()
+            while ot_poll_event(core, &e) {
+                if e.kind == 1 { connected = true } else if e.kind == 4 { connected = false }
+                onEvent?(e)
+            }
+            timer?.cancel(); timer = nil
+            let due = ot_next_timeout(core)
+            guard due != .max else { return }
+            let t = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+            let wait = due > Self.micros() ? due - Self.micros() : 0
+            t.schedule(deadline: .now() + .microseconds(Int(wait)), leeway: .microseconds(100))
+            t.setEventHandler { [weak self] in self?.pump() }
+            t.resume()
+            timer = t
+        }
+        func stop() { ot_close(core); pump(); timer?.cancel(); timer = nil; connection?.cancel() }
+        deinit { timer?.cancel(); ot_free(core) }
     }
-    listener.start(queue: .main)
-    spin(3) { listener.state == .ready }
-    let client = Channel(NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: secureParameters(code: code)))
-    client.start()
-    spin(6) { client.isReady && server?.isReady == true }
-    guard client.isReady else { die("could not connect") }
-    let t = repeating(1 / rate) {
-        guard movesOut.count < total else { return }
-        movesOut.append(now())
-        client.send(.move(dx: 3, dy: -1))
-        if movesOut.count % 30 == 0 {
-            clicksOut.append(now())
-            client.send(.button(number: 0, down: clicksOut.count % 2 == 1, flags: 0))
+    private let client: End, server: End, listener: NWListener
+    var isReady: Bool { client.connected && server.connected }
+
+    init(port: NWEndpoint.Port, into arrivals: Arrivals) {
+        let secret = Array(PairingCode.normalize(PairingCode.generate())!.utf8)
+        (client, server) = (End(connect: true, secret: secret), End(connect: false, secret: secret))
+        let p = NWParameters.udp
+        p.allowLocalEndpointReuse = true
+        guard let l = try? NWListener(using: p, on: port) else { die("UDP port \(port) is busy") }
+        listener = l
+        server.onEvent = { e in
+            if e.kind == 2 { arrivals.move(Int(e.dx.rounded())) } else if e.kind == 3 { arrivals.click() }
+        }
+        l.newConnectionHandler = { [server] in server.attach($0) }
+        l.start(queue: .main)
+        spin(3) { l.state == .ready }
+        client.attach(NWConnection(host: "127.0.0.1", port: port, using: .udp))
+        client.pump()
+    }
+    func move() { ot_motion(client.core, 1, 0); client.pump() }
+    func click(down: Bool) { var b: [UInt8] = [1, 0, down ? 1 : 0]; _ = ot_send(client.core, &b, b.count); client.pump() }
+    func stop() { client.stop(); server.stop(); listener.cancel() }
+}
+
+/// Steady movement at trackpad speed, with a click or release every quarter second.
+func run(_ transport: String, label: String, seconds: Double, port: UInt16) -> RunReport {
+    let link = probe(port: port, count: 3000)
+    let rate = 120.0, total = Int(seconds * rate), p = NWEndpoint.Port(rawValue: port)!
+    let arrivals = Arrivals()
+    let t: Transport = transport == "udp" ? UDPTransport(port: p, into: arrivals) : TCPTransport(port: p, into: arrivals)
+    spin(6) { t.isReady }
+    guard t.isReady else { die("could not connect over \(transport)") }
+    var moves: [Double] = [], clicks: [Double] = []
+    let timer = repeating(1 / rate) {
+        guard moves.count < total else { return }
+        moves.append(now())
+        t.move()
+        if moves.count % 30 == 0 {
+            clicks.append(now())
+            t.click(down: clicks.count % 2 == 1)
         }
     }
-    spin(seconds * 1.5 + 5) { movesOut.count == total }
-    spin(5) { movesIn.count == total && clicksIn.count == clicksOut.count }
-    t.cancel(); client.close(); server?.close(); listener.cancel()
-    let actual = Double(movesOut.count - 1) / (movesOut.last! - movesOut.first!)
-    return RunReport(label: label, transport: "tcp-tls", date: ISO8601DateFormatter().string(from: Date()),
-                     seconds: seconds, movesPerSecond: actual, link: link,
-                     movement: LagReport(sent: movesOut, arrivals: movesIn),
-                     clicks: LagReport(sent: clicksOut, arrivals: clicksIn, countFreezes: false))
+    spin(seconds * 1.5 + 5) { moves.count == total }
+    spin(5) { arrivals.moved == total && arrivals.clicks.count == clicks.count }
+    timer.cancel(); t.stop(); spin(0.2)
+    return RunReport(label: label, transport: transport == "udp" ? "udp-rust" : "tcp-tls", date: ISO8601DateFormatter().string(from: Date()),
+                     seconds: seconds, movesPerSecond: Double(moves.count - 1) / (moves.last! - moves.first!), link: link,
+                     movement: LagReport(sent: moves, arrivals: arrivals.moves),
+                     clicks: LagReport(sent: clicks, arrivals: arrivals.clicks, countFreezes: false))
 }
 
 func selftest() {
@@ -136,15 +237,16 @@ case "probe":
     let r = probe(port: port, count: 1500)
     print(String(format: "%.2f %.2f", r.roundTripMedian, r.lossPercent))
 case "run":
-    guard a.count >= 5, let seconds = Double(a[3]), seconds > 0, let port = UInt16(a[4]) else { die("usage: bench run <label> <seconds> <port> [file]") }
-    let r = run(label: a[2], seconds: seconds, port: port), m = r.movement
-    print(String(format: "%@: link %.1f ms round trip, %.1f%% loss | movement p50 %.1f  p95 %.1f  p99 %.1f  p99.9 %.1f  max %.1f ms | freezes %d (longest %.0f ms) | clicks p50 %.1f  p99 %.1f  max %.1f ms | missing %d",
-                 r.label, r.link.roundTripMedian, r.link.lossPercent, m.p50, m.p95, m.p99, m.p999, m.max, m.freezes, m.longestFreeze,
+    guard a.count >= 6, ["tcp", "udp"].contains(a[2]), let seconds = Double(a[4]), seconds > 0, let port = UInt16(a[5])
+    else { die("usage: bench run <tcp|udp> <label> <seconds> <port> [file]") }
+    let r = run(a[2], label: a[3], seconds: seconds, port: port), m = r.movement
+    print(String(format: "%@ %@: link %.1f ms round trip, %.1f%% loss | movement p50 %.1f  p95 %.1f  p99 %.1f  p99.9 %.1f  max %.1f ms | freezes %d (longest %.0f ms) | clicks p50 %.1f  p99 %.1f  max %.1f ms | missing %d",
+                 a[2], r.label, r.link.roundTripMedian, r.link.lossPercent, m.p50, m.p95, m.p99, m.p999, m.max, m.freezes, m.longestFreeze,
                  r.clicks.p50, r.clicks.p99, r.clicks.max, m.missing + r.clicks.missing))
-    if a.count > 5 {
+    if a.count > 6 {
         let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]
         e.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
-        try! e.encode(r).write(to: URL(fileURLWithPath: a[5]))
+        try! e.encode(r).write(to: URL(fileURLWithPath: a[6]))
     }
-default: die("usage: bench selftest | probe <port> | run <label> <seconds> <port> [file]")
+default: die("usage: bench selftest | probe <port> | run <tcp|udp> <label> <seconds> <port> [file]")
 }
