@@ -156,9 +156,13 @@ final class Controller {
     private var heldLocally: Set<Int> = []
     private var lastActivity: TimeInterval = 0
 
-    init(pointer: Pointer = SystemPointer(), layout: DisplayLayout = .current()) {
+    private let capturesInput: Bool
+
+    /// Tests pass `capturesInput: false` so they never see or hold back real input.
+    init(pointer: Pointer = SystemPointer(), layout: DisplayLayout = .current(), capturesInput: Bool = true) {
         self.pointer = pointer
         self.layout = layout
+        self.capturesInput = capturesInput
     }
 
     static let hotKeyCode = 40 // K
@@ -211,7 +215,7 @@ final class Controller {
     private func tick() {
         // Drop the tap at once if permission is revoked: a tap macOS no longer
         // trusts can otherwise hold up this Mac's own input.
-        let trusted = AXIsProcessTrusted()
+        let trusted = capturesInput && AXIsProcessTrusted()
         if trusted, tap == nil { startTap() } else if !trusted, tap != nil { goLocal("Permission removed"); stopTap() }
         if isRemote {
             trip.longestSilence = max(trip.longestSilence, link.silence)

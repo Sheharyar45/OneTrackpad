@@ -172,7 +172,7 @@ for (name, location) in models {
     rec.frames = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
     r.start(code: code)
     _ = wait(5) { r.port != nil }
-    let c = Controller(pointer: p, layout: one)
+    let c = Controller(pointer: p, layout: one, capturesInput: false)
     c.start(code: code, direct: [.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: r.port!)!)])
     _ = wait(5) { c.link.isUsable }
     p.at = edgePoint
@@ -241,7 +241,7 @@ do {
     _ = wait(5) { r.port != nil }
     let relay = Relay(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: r.port!)!))
     _ = wait(5) { relay.port ?? 0 != 0 }
-    let c = Controller(pointer: p, layout: one)
+    let c = Controller(pointer: p, layout: one, capturesInput: false)
     var reason = ""
     c.onTripEnd = { reason = $0 }
     c.start(code: code, direct: [.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: relay.port!)!)])
@@ -251,6 +251,7 @@ do {
     let press = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: edgePoint, mouseButton: .left)!
     _ = c.handle(.leftMouseDown, press)
     check(wait(2) { rec.log.last == "button0 down x1" } && c.isRemote, "on the other Mac with the button held")
+    check(!c.tapRunning, "tests leave the real trackpad alone")
     relay.alive = false
     let t = Date()
     check(wait(4) { !c.isRemote } && !p.pinned && !p.hidden, String(format: "pointer comes back by itself after %.1f s", -t.timeIntervalSinceNow))
