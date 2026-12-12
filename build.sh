@@ -7,6 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 PATH="$PATH:$HOME/.cargo/bin"
 export MACOSX_DEPLOYMENT_TARGET=13.0
+# Keep the builder's home folder out of the paths Rust stores in the app.
+export RUSTFLAGS="--remap-path-prefix=$HOME=~"
 mkdir -p build
 native=$(uname -m | sed 's/arm64/aarch64/')-apple-darwin
 
