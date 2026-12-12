@@ -26,7 +26,12 @@ macOS has a built-in version of this called Universal Control, but it only works
 
 You need two Macs on macOS 13 or later, on the same network. Run the same version on both.
 
-Download `OneTrackpad.zip` from the [latest release](https://github.com/Sheharyar45/OneTrackpad/releases/latest), unzip it and move the app to Applications. Or [build it yourself](#build-from-source).
+Download `OneTrackpad.zip`, unzip it and move the app to Applications. Or [build it yourself](#build-from-source).
+
+| Version | What it is |
+|---|---|
+| [**1.2**](https://github.com/Sheharyar45/OneTrackpad/releases/tag/v1.2) | Stable. Uses the older TCP connection. |
+| [**2.0 beta**](https://github.com/Sheharyar45/OneTrackpad/releases/tag/v2.0-beta.1) | The Rust UDP transport described on this page. Passes its tests, but has had little real-world use so far. |
 
 > [!NOTE]
 > The app is not notarized by Apple, so macOS will probably block it the first time. Go to **System Settings → Privacy & Security** and click **Open Anyway**.
@@ -93,7 +98,7 @@ Measured with 60 seconds of movement at 120 per second, over a link with 4 ms de
 | 2% | 253 ms | 21 ms | 103 ms | 13 ms | 4 | 0 |
 | 5% | 261 ms | 30 ms | 228 ms | 13 ms | 21 | 0 |
 
-This is one run on one Mac with macOS emulating the loss, so expect some variation. An earlier TCP run froze once at 1% loss. On a good network the two feel the same. The raw results are in `Bench/results`, and `Bench/run.sh` repeats the test.
+This is one run on one Mac with macOS emulating the loss, made just before the transport was built into the app, so expect some variation. An earlier TCP run froze once at 1% loss. On a good network the two feel the same. The raw results are in `Bench/results`, and `Bench/run.sh` repeats the test.
 
 ## Tech used
 
